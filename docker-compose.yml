@@ -1,0 +1,101 @@
+# Text-only TTS SaaS: Nginx -> API (FastAPI) + Worker (RQ/Kokoro) + Postgres + Redis
+# Model: hexgrad/Kokoro-82M-v1.1-zh (cached in volume hf-cache)
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tts}
+      POSTGRES_USER: ${POSTGRES_USER:-tts}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tts}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tts} -d ${POSTGRES_DB:-tts}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tts}:${POSTGRES_PASSWORD:-tts}@postgres:5432/${POSTGRES_DB:-tts}
+      REDIS_URL: redis://redis:6379/0
+      AUDIO_DIR: /data/audio
+      HF_HOME: /hf-cache
+      HF_HUB_CACHE: /hf-cache/hub
+      KOKORO_REPO_ID: ${KOKORO_REPO_ID:-hexgrad/Kokoro-82M-v1.1-zh}
+      KOKORO_LANG_CODE: ${KOKORO_LANG_CODE:-z}
+      MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-20000}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - audio-data:/data/audio
+      - hf-cache:/hf-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command:
+      [
+        "/bin/sh",
+        "-c",
+        "python preload_model.py && exec rq worker -u redis://redis:6379/0 tts",
+      ]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tts}:${POSTGRES_PASSWORD:-tts}@postgres:5432/${POSTGRES_DB:-tts}
+      REDIS_URL: redis://redis:6379/0
+      AUDIO_DIR: /data/audio
+      HF_HOME: /hf-cache
+      HF_HUB_CACHE: /hf-cache/hub
+      KOKORO_REPO_ID: ${KOKORO_REPO_ID:-hexgrad/Kokoro-82M-v1.1-zh}
+      KOKORO_LANG_CODE: ${KOKORO_LANG_CODE:-z}
+      MAX_TEXT_CHARS: ${MAX_TEXT_CHARS:-20000}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - audio-data:/data/audio
+      - hf-cache:/hf-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:
+  audio-data:
+  hf-cache:
